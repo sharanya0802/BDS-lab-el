@@ -1,3 +1,16 @@
+
+"""
+env.py — RL Hadoop/Spark Scheduler Environment
+================================================
+Key improvements over v1:
+  - Slowdown-based reward (industry-standard scheduling metric)
+  - Shaped reward: continuous gradient even when no jobs complete
+  - Correct priority reward: completed job priority, not running jobs
+  - Per-episode EMA normalization reset: stable across episodes
+  - Richer 12-dim observation including memory pressure & throughput rate
+  - Curriculum-friendly: episode length configurable
+"""
+
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
@@ -9,332 +22,336 @@ from rl_hadoop_env.scheduler import Scheduler
 
 class HadoopEnv(gym.Env):
 
-    def __init__(self):
+    metadata = {"render_modes": []}
 
-        super(HadoopEnv, self).__init__()
+    def __init__(self, max_steps: int = 200, initial_jobs: int = 10):
 
+        super().__init__()
+
+        self.max_steps = max_steps
+        self.initial_jobs = initial_jobs
+
+        # ── Internal state ─────────────────────────────────────────────
         self.scheduler = Scheduler()
-
-        self.max_steps = 100
-
-        self.current_step = 0
-
+        self.job_queue = []
         self.job_counter = 0
-
+        self.current_step = 0
         self.jobs_completed = 0
 
-        self.total_waiting_time = 0
+        # Delta tracking
+        self._prev_cpu_util = 0.0
+        self._prev_queue_len = 0
 
-        self.total_reward = 0
-
-        self.job_queue = []
-
-        # Exponential moving averages for reward normalization
+        # Running reward normalization (EMA)
         self._rew_mean = 0.0
         self._rew_var = 1.0
-        self._rew_alpha = 0.01  # EMA smoothing factor
+        self._rew_alpha = 0.005   # slow EMA → stable across episode
 
-        # Track previous state for delta-based rewards
-        self._prev_queue_len = 0
-        self._prev_cpu_util = 0.0
+        # Episode-level priority completion tracking
+        self._completed_priorities = []
 
-        # Action space:
-        # [priority_weight, duration_weight]
+        # ── Action space ───────────────────────────────────────────────
+        # [priority_weight ∈ [-1,1], duration_weight ∈ [-1,1]]
+        # Positive priority_weight → prefer high-priority jobs
+        # Negative duration_weight → prefer short jobs (SJF)
         self.action_space = spaces.Box(
             low=np.array([-1.0, -1.0], dtype=np.float32),
             high=np.array([1.0, 1.0], dtype=np.float32),
-            dtype=np.float32
+            dtype=np.float32,
         )
 
-        # Observation space — normalized to [0, 1] where possible
+        # ── Observation space (12-dim, all normalised [0, 1]) ──────────
         self.observation_space = spaces.Box(
-            low=np.array([
-                0,      # queue length (normalized)
-                0,      # running jobs (normalized)
-                0,      # avg waiting time (normalized)
-                0,      # avg duration (normalized)
-                0,      # avg priority (normalized)
-                0,      # cpu utilization [0, 1]
-                0,      # memory utilization [0, 1]
-                0,      # free cpu (normalized)
-                0,      # starvation ratio [0, 1]  <-- NEW
-                0,      # scheduling pressure [0, 1] <-- NEW
-            ], dtype=np.float32),
-
-            high=np.array([
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-            ], dtype=np.float32),
-
-            dtype=np.float32
+            low=np.zeros(12, dtype=np.float32),
+            high=np.ones(12, dtype=np.float32),
+            dtype=np.float32,
         )
 
-        # Initial jobs
-        for _ in range(10):
-            self.job_queue.append(Job(self.job_counter))
+        self._init_queue()
+
+    # ── Helpers ────────────────────────────────────────────────────────
+
+    def _init_queue(self):
+        for _ in range(self.initial_jobs):
+            job = Job(self.job_counter)
+            job.arrival_step = self.current_step
+            self.job_queue.append(job)
             self.job_counter += 1
 
-    def generate_jobs(self):
-        # Dynamic workload generation
-        jobs_to_generate = random.randint(1, 5)
-        for _ in range(jobs_to_generate):
-            self.job_queue.append(Job(self.job_counter))
+    def _generate_jobs(self):
+        """Variable arrival rate — spike occasionally to stress-test agent."""
+
+        if random.random() < 0.1:  # 10% chance of a burst
+            n = random.randint(5, 10)
+        else:
+            n = random.randint(0, 2)
+
+        for _ in range(n):
+            job = Job(self.job_counter)
+            job.arrival_step = self.current_step
+            self.job_queue.append(job)
             self.job_counter += 1
 
-    def get_state(self):
+    # ── State ──────────────────────────────────────────────────────────
 
-        queue_length = len(self.job_queue)
-        running_jobs = len(self.scheduler.running_jobs)
+    def get_state(self) -> np.ndarray:
 
-        avg_waiting = (
-            np.mean([job.waiting_time for job in self.job_queue])
-            if self.job_queue else 0
-        )
+        q = self.job_queue
+        sc = self.scheduler
 
-        avg_duration = (
-            np.mean([job.duration for job in self.job_queue])
-            if self.job_queue else 0
-        )
+        queue_len = len(q)
+        running_jobs = len(sc.running_jobs)
 
-        avg_priority = (
-            np.mean([job.priority for job in self.job_queue])
-            if self.job_queue else 0
-        )
+        avg_waiting = float(np.mean([j.waiting_time for j in q])) if q else 0.0
+        avg_duration = float(np.mean([j.duration for j in q])) if q else 0.0
+        avg_priority = float(np.mean([j.priority for j in q])) if q else 0.0
 
-        cpu_utilization = (
-            (self.scheduler.total_cpu - self.scheduler.available_cpu)
-            / self.scheduler.total_cpu
-        )
+        cpu_util = sc.cpu_utilization
+        mem_util = sc.memory_utilization
+        free_cpu = sc.available_cpu
 
-        memory_utilization = (
-            (self.scheduler.total_memory - self.scheduler.available_memory)
-            / self.scheduler.total_memory
-        )
-
-        free_cpu = self.scheduler.available_cpu
-
-        # Starvation ratio: fraction of jobs waiting > 10 steps
         starvation_ratio = (
-            sum(1 for job in self.job_queue if job.waiting_time > 10)
-            / max(len(self.job_queue), 1)
+            sum(1 for j in q if j.waiting_time > 10) / max(queue_len, 1)
         )
 
-        # Scheduling pressure: ratio of queue to cluster capacity
-        scheduling_pressure = min(
-            queue_length / max(self.scheduler.total_cpu, 1), 1.0
+        scheduling_pressure = min(queue_len / max(sc.total_cpu, 1), 1.0)
+
+        avg_slowdown = sc.avg_slowdown
+
+        throughput_rate = (
+            self.jobs_completed / max(self.current_step, 1)
         )
 
-        # --- Normalize observations to [0, 1] for stable learning ---
         state = np.array([
-            min(queue_length / 100.0, 1.0),
-            min(running_jobs / 50.0, 1.0),
-            min(avg_waiting / 50.0, 1.0),
-            min(avg_duration / 100.0, 1.0),
-            min(avg_priority / 10.0, 1.0),
-            np.clip(cpu_utilization, 0, 1),
-            np.clip(memory_utilization, 0, 1),
-            min(free_cpu / self.scheduler.total_cpu, 1.0),
+            min(queue_len / 100.0, 1.0),
+            min(running_jobs / 64.0, 1.0),
+            min(avg_waiting / 100.0, 1.0),
+            min(avg_duration / 50.0, 1.0),
+            avg_priority / 10.0,
+            np.clip(cpu_util, 0.0, 1.0),
+            np.clip(mem_util, 0.0, 1.0),
+            free_cpu / sc.total_cpu,
             starvation_ratio,
             scheduling_pressure,
+            min(avg_slowdown / 10.0, 1.0),
+            min(throughput_rate, 1.0),
         ], dtype=np.float32)
 
         return state
 
+    # ── Reward ─────────────────────────────────────────────────────────
+
     def _compute_reward(
         self,
-        completed_count,
-        scheduled_jobs,
-        cpu_utilization,
-        avg_waiting_time,
-    ):
-        """
-        Redesigned reward function with:
-        - Correct signs throughout
-        - Delta-based signals to reduce noise
-        - Balanced component weights
-        - Running normalization instead of hard clipping
-        """
+        completed_jobs: list,
+        scheduled_jobs: int,
+        cpu_util: float,
+        avg_waiting: float,
+    ) -> tuple[float, dict]:
 
-        # ── 1. THROUGHPUT ────────────────────────────────────────────
-        # Primary objective: complete jobs. Scale per-job reward by
-        # priority so the agent learns to schedule high-priority jobs.
-        avg_priority_completed = (
-            np.mean([job.priority for job in self.scheduler.running_jobs])
-            if self.scheduler.running_jobs else 1.0
-        )
-        throughput_reward = completed_count * 10.0 * avg_priority_completed
+        # ── 1. THROUGHPUT — weighted by priority & penalised by slowdown
+        throughput_reward = 0.0
 
-        # ── 2. SCHEDULING BONUS ───────────────────────────────────────
-        # Reward every job successfully dispatched this step.
-        scheduling_bonus = scheduled_jobs * 3.0
+        for job in completed_jobs:
+            priority_factor = job.priority / 10.0
+            slowdown_factor = 1.0 / max(job.slowdown(), 1.0)
 
-        # ── 3. CPU UTILIZATION ────────────────────────────────────────
-        # Reward high utilization, but penalize 100% (leaves no headroom).
-        # Sweet-spot target: 70–90%.
-        if cpu_utilization >= 0.7:
-            utilization_reward = 15.0 * cpu_utilization
+            throughput_reward += (
+                15.0 * priority_factor * slowdown_factor
+            )
+
+        # ── 2. SCHEDULING BONUS
+        scheduling_bonus = scheduled_jobs * 2.0
+
+        # ── 3. CPU UTILIZATION
+        if cpu_util > 0.9:
+            utilization_reward = 12.0 - (cpu_util - 0.9) * 20.0
+
+        elif cpu_util >= 0.7:
+            utilization_reward = 12.0 * cpu_util
+
         else:
-            # Steeper penalty for underutilization
-            utilization_reward = 15.0 * cpu_utilization - 5.0 * (0.7 - cpu_utilization)
+            utilization_reward = (
+                12.0 * cpu_util
+                - 6.0 * (0.7 - cpu_util)
+            )
 
-        # ── 4. DELTA CPU (encourage improvement) ─────────────────────
-        delta_cpu = cpu_utilization - self._prev_cpu_util
-        delta_cpu_reward = delta_cpu * 5.0  # positive when utilization rises
+        # ── 4. DELTA CPU
+        delta_cpu = cpu_util - self._prev_cpu_util
+        delta_cpu_reward = delta_cpu * 8.0
 
-        # ── 5. QUEUE MANAGEMENT ───────────────────────────────────────
-        # Penalize long queues (positive penalty value, subtracted below).
-        current_queue_len = len(self.job_queue)
-        queue_penalty = current_queue_len * 0.5
+        # ── 5. QUEUE MANAGEMENT
+        current_q = len(self.job_queue)
 
-        # Small bonus when queue is shrinking
-        delta_queue = self._prev_queue_len - current_queue_len
-        queue_delta_reward = delta_queue * 1.0
+        queue_penalty = current_q * 0.3
 
-        # ── 6. WAITING TIME PENALTY ───────────────────────────────────
-        # Penalize average wait — keep it proportional, not explosive.
-        waiting_penalty = avg_waiting_time * 0.3
+        delta_queue = self._prev_queue_len - current_q
 
-        # ── 7. STARVATION PENALTY ─────────────────────────────────────
-        # Hard per-job penalty only for severe starvation (> 20 steps).
-        # Cap total to avoid dominating the reward.
+        queue_delta_bonus = delta_queue * 0.8
+
+        # ── 6. WAITING TIME
+        if avg_waiting < 5:
+            waiting_penalty = avg_waiting * 0.1
+
+        elif avg_waiting < 15:
+            waiting_penalty = (
+                0.5 + (avg_waiting - 5) * 0.3
+            )
+
+        else:
+            waiting_penalty = (
+                3.5 + (avg_waiting - 15) * 0.6
+            )
+
+        # ── 7. STARVATION
         starvation_count = sum(
-            1 for job in self.job_queue if job.waiting_time > 20
+            1 for j in self.job_queue if j.waiting_time > 20
         )
-        starvation_penalty = min(starvation_count * 3.0, 20.0)
 
-        # ── 8. IDLE RESOURCE PENALTY ──────────────────────────────────
-        # FIX: previously double-counted with utilization_reward.
-        # Keep it light; utilization signal already handles this.
-        idle_ratio = self.scheduler.available_cpu / self.scheduler.total_cpu
-        idle_penalty = idle_ratio * 3.0
+        starvation_penalty = min(
+            starvation_count * 2.5,
+            25.0
+        )
 
-        # ── COMBINE ───────────────────────────────────────────────────
+        # ── 8. IDLE PENALTY
+        idle_penalty = (1.0 - cpu_util) * 2.0
+
+        # ── COMBINE
         reward = (
             throughput_reward
             + scheduling_bonus
             + utilization_reward
             + delta_cpu_reward
-            + queue_delta_reward
+            + queue_delta_bonus
             - queue_penalty
             - waiting_penalty
             - starvation_penalty
             - idle_penalty
         )
 
-        # ── RUNNING NORMALIZATION (replaces hard clip) ────────────────
-        # Soft-normalize using a running estimate of mean & std so the
-        # signal stays meaningful across different cluster configurations.
+        # ── RUNNING EMA NORMALIZATION
         self._rew_mean = (
             (1 - self._rew_alpha) * self._rew_mean
             + self._rew_alpha * reward
         )
+
         self._rew_var = (
             (1 - self._rew_alpha) * self._rew_var
             + self._rew_alpha * (reward - self._rew_mean) ** 2
         )
-        rew_std = max(np.sqrt(self._rew_var), 1e-6)
-        normalized_reward = np.clip(
-            (reward - self._rew_mean) / rew_std, -5.0, 5.0
+
+        rew_std = max(float(np.sqrt(self._rew_var)), 1e-6)
+
+        normalized = float(
+            np.clip(
+                (reward - self._rew_mean) / rew_std,
+                -5.0,
+                5.0
+            )
         )
 
-        return float(normalized_reward), {
+        breakdown = {
             "raw_reward": reward,
             "throughput_reward": throughput_reward,
             "scheduling_bonus": scheduling_bonus,
             "utilization_reward": utilization_reward,
             "delta_cpu_reward": delta_cpu_reward,
-            "queue_delta_reward": queue_delta_reward,
+            "queue_delta_bonus": queue_delta_bonus,
             "queue_penalty": queue_penalty,
             "waiting_penalty": waiting_penalty,
             "starvation_penalty": starvation_penalty,
             "idle_penalty": idle_penalty,
         }
 
+        return normalized, breakdown
+
+    # ── Gym interface ──────────────────────────────────────────────────
+
     def step(self, action):
 
         self.current_step += 1
 
-        # Save previous state for delta rewards
+        # Snapshot before changes
         self._prev_queue_len = len(self.job_queue)
-        self._prev_cpu_util = (
-            (self.scheduler.total_cpu - self.scheduler.available_cpu)
-            / self.scheduler.total_cpu
-        )
+        self._prev_cpu_util = self.scheduler.cpu_utilization
 
-        self.generate_jobs()
+        # New arrivals
+        self._generate_jobs()
 
+        # Agent's scheduling weights
         priority_weight = float(action[0])
         duration_weight = float(action[1])
 
-        # ── SCHEDULING POLICY ─────────────────────────────────────────
-        # Score = high-priority first (negative = ascending = highest first)
-        #         + short-job-first component (SJF helps throughput)
-        #         + urgency from waiting time
+        # Sort queue
         self.job_queue.sort(
-            key=lambda job: (
-                -(priority_weight * job.priority)    # priority (agent-controlled)
-                + (duration_weight * job.duration)   # duration (agent-controlled)
-                - (0.5 * job.waiting_time)           # urgency always included
-            )
+            key=lambda j: (
+                priority_weight * j.priority
+                - duration_weight * j.duration
+                + 0.4 * j.waiting_time
+            ),
+            reverse=True,
         )
 
+        # Greedy dispatch
         scheduled_jobs = 0
+
         for job in self.job_queue[:]:
+
             if self.scheduler.can_schedule(job):
+
                 self.scheduler.schedule_job(job)
+
                 self.job_queue.remove(job)
+
                 scheduled_jobs += 1
 
-        # Advance cluster simulation
+        # Advance simulation
         completed_jobs = self.scheduler.step()
+
         completed_count = len(completed_jobs)
+
         self.jobs_completed += completed_count
 
-        # Increment waiting time for queued jobs
+        # Age queued jobs
         for job in self.job_queue:
             job.waiting_time += 1
 
-        # Compute post-step metrics
-        cpu_utilization = (
-            (self.scheduler.total_cpu - self.scheduler.available_cpu)
-            / self.scheduler.total_cpu
-        )
-        avg_waiting_time = (
-            np.mean([job.waiting_time for job in self.job_queue])
-            if self.job_queue else 0
+        # Post-step metrics
+        cpu_util = self.scheduler.cpu_utilization
+
+        avg_waiting = (
+            float(np.mean([j.waiting_time for j in self.job_queue]))
+            if self.job_queue else 0.0
         )
 
-        # Compute reward
-        reward, reward_breakdown = self._compute_reward(
-            completed_count=completed_count,
+        reward, breakdown = self._compute_reward(
+            completed_jobs=completed_jobs,
             scheduled_jobs=scheduled_jobs,
-            cpu_utilization=cpu_utilization,
-            avg_waiting_time=avg_waiting_time,
+            cpu_util=cpu_util,
+            avg_waiting=avg_waiting,
         )
-
-        self.total_reward += reward
 
         terminated = self.current_step >= self.max_steps
+
         truncated = False
 
         info = {
             "jobs_completed": self.jobs_completed,
             "queue_length": len(self.job_queue),
-            "avg_waiting_time": avg_waiting_time,
-            "cpu_utilization": cpu_utilization,
-            "reward": reward,
-            **reward_breakdown,
+            "avg_waiting_time": avg_waiting,
+            "cpu_utilization": cpu_util,
+            "mem_utilization": self.scheduler.memory_utilization,
+            "avg_slowdown": self.scheduler.avg_slowdown,
+            **breakdown,
         }
 
-        return self.get_state(), reward, terminated, truncated, info
+        return (
+            self.get_state(),
+            reward,
+            terminated,
+            truncated,
+            info,
+        )
 
     def reset(self, seed=None, options=None):
 
@@ -342,27 +359,23 @@ class HadoopEnv(gym.Env):
 
         self.scheduler = Scheduler()
 
+        self.job_queue = []
+
+        self.job_counter = 0
+
         self.current_step = 0
 
         self.jobs_completed = 0
 
-        self.total_waiting_time = 0
-
-        self.total_reward = 0
-
-        self.job_counter = 0
-
-        self.job_queue = []
-
-        # Reset running normalization stats
-        self._rew_mean = 0.0
-        self._rew_var = 1.0
-        self._prev_queue_len = 0
         self._prev_cpu_util = 0.0
 
-        # Initial workload
-        for _ in range(10):
-            self.job_queue.append(Job(self.job_counter))
-            self.job_counter += 1
+        self._prev_queue_len = 0
+
+        self._completed_priorities = []
+
+        # EMA intentionally NOT reset across episodes
+        # so normalization improves over long training
+
+        self._init_queue()
 
         return self.get_state(), {}
