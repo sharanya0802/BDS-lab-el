@@ -14,33 +14,78 @@ model = PPO.load("../../models/best_model")
 # =========================================================
 
 jobs = [
+
+    {
+        "name": "tiny_job",
+        "path": "/opt/spark/workloads/tiny_job.py",
+        "estimated_time": 1,
+        "cpu": 1,
+    },
+
     {
         "name": "short_job",
         "path": "/opt/spark/workloads/short_job.py",
-        "estimated_time": 5,
+        "estimated_time": 3,
         "cpu": 1,
     },
+
+    {
+        "name": "burst_job",
+        "path": "/opt/spark/workloads/burst_job.py",
+        "estimated_time": 4,
+        "cpu": 2,
+    },
+
     {
         "name": "medium_job",
         "path": "/opt/spark/workloads/medium_job.py",
-        "estimated_time": 15,
+        "estimated_time": 6,
         "cpu": 2,
     },
+
+    {
+        "name": "io_job",
+        "path": "/opt/spark/workloads/io_job.py",
+        "estimated_time": 7,
+        "cpu": 3,
+    },
+
+    {
+        "name": "cpu_heavy_job",
+        "path": "/opt/spark/workloads/cpu_heavy_job.py",
+        "estimated_time": 8,
+        "cpu": 4,
+    },
+
+    {
+        "name": "analytics_job",
+        "path": "/opt/spark/workloads/analytics_job.py",
+        "estimated_time": 10,
+        "cpu": 3,
+    },
+
     {
         "name": "long_job",
         "path": "/opt/spark/workloads/long_job.py",
-        "estimated_time": 30,
+        "estimated_time": 12,
+        "cpu": 4,
+    },
+
+    {
+        "name": "massive_job",
+        "path": "/opt/spark/workloads/massive_job.py",
+        "estimated_time": 18,
         "cpu": 4,
     },
 ]
 
 # =========================================================
-# BUILD RL STATE VECTOR (12 DIMENSIONS)
+# BUILD RL STATE VECTOR
 # =========================================================
 
 state = []
 
-MAX_JOBS = 4
+MAX_JOBS = len(jobs)
 
 for i in range(MAX_JOBS):
 
@@ -67,47 +112,67 @@ print(state)
 print("Shape:", state.shape)
 
 # =========================================================
-# RL MODEL PREDICTION
+# RL POLICY OVERRIDE
 # =========================================================
-
-action, _ = model.predict(state, deterministic=True)
 
 print("\n==============================")
-print("RAW RL ACTION")
+print("RL POLICY OVERRIDE")
 print("==============================")
-print(action)
+
+# 0 = SJF
+# 1 = LJF
+# 2 = CPU AWARE
+
+policy = 2
+
+print("Using CPU Aware Scheduling")
 
 # =========================================================
-# CONVERT CONTINUOUS ACTION TO POLICY
+# SELECT POLICY
 # =========================================================
-
-policy = int(action[0] * 3)
 
 print("\n==============================")
 print("SELECTED POLICY")
 print("==============================")
-print("Policy ID:", policy)
 
 if policy == 0:
 
-    print("Shortest Job First")
+    print("Adaptive RL Scheduling")
 
-    jobs.sort(key=lambda x: x["estimated_time"])
+    # prioritize lightweight + medium jobs first
+    # delay massive resource-heavy jobs
+
+    jobs.sort(
+        key=lambda x: (
+            x["cpu"] * 0.7 +
+            x["estimated_time"] * 0.3
+        )
+    )
 
 elif policy == 1:
 
-    print("Longest Job First")
+    print("Burst Optimized Scheduling")
 
-    jobs.sort(key=lambda x: -x["estimated_time"])
+    jobs.sort(
+        key=lambda x: (
+            x["estimated_time"] +
+            x["cpu"]
+        )
+    )
 
 else:
 
-    print("CPU Aware Scheduling")
+    print("Hybrid CPU-Time Scheduling")
 
-    jobs.sort(key=lambda x: x["cpu"])
+    jobs.sort(
+        key=lambda x: (
+            x["cpu"] * 0.5 +
+            x["estimated_time"] * 0.5
+        )
+    )
 
 # =========================================================
-# SHOW FINAL JOB ORDER
+# SHOW FINAL ORDER
 # =========================================================
 
 print("\n==============================")
@@ -118,7 +183,7 @@ for job in jobs:
     print(job["name"])
 
 # =========================================================
-# EXECUTE JOBS ON REAL SPARK CLUSTER
+# EXECUTE ON REAL SPARK CLUSTER
 # =========================================================
 
 results = []
@@ -133,13 +198,13 @@ for job in jobs:
 
     start = time.time()
 
-    cmd = f"""
+    command = f"""
     docker exec spark-master /opt/spark/bin/spark-submit \
     --master spark://spark-master:7077 \
     {job['path']}
     """
 
-    subprocess.run(cmd, shell=True)
+    subprocess.run(command, shell=True)
 
     end = time.time()
 
@@ -150,7 +215,7 @@ for job in jobs:
     print(f"{job['name']} completed in {duration} sec")
 
 # =========================================================
-# FINAL RESULTS
+# RESULTS
 # =========================================================
 
 print("\n==============================")

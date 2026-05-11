@@ -1,19 +1,23 @@
 from pyspark.sql import SparkSession
+from pyspark.sql.functions import col
 import time
 
-spark = SparkSession.builder.appName("short_job").getOrCreate()
+spark = SparkSession.builder.appName("ShortJob").getOrCreate()
 
 start = time.time()
 
-data = spark.range(1000000)
-count = data.count()
+df = spark.range(100000)
 
-time.sleep(2)
+result = (
+    df.filter(col("id") % 2 == 0)
+      .groupBy()
+      .sum()
+)
+
+result.show()
 
 end = time.time()
 
-print("SHORT JOB")
-print("Count:", count)
-print("Execution Time:", end - start)
+print(f"SHORT JOB TIME: {round(end - start, 2)} sec")
 
 spark.stop()

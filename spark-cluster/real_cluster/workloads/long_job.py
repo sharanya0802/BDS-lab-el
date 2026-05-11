@@ -1,24 +1,28 @@
 from pyspark.sql import SparkSession
+from pyspark.sql.functions import rand
 import time
 
-spark = SparkSession.builder.appName("long_job").getOrCreate()
+spark = SparkSession.builder.appName("LongJob").getOrCreate()
 
 start = time.time()
 
-data = spark.range(50000000)
+df = spark.range(5000000)
 
-result = (
-    data.repartition(16)
-    .groupBy()
-    .sum()
-    .collect()
-)
+df = df.withColumn("value", rand())
 
-time.sleep(10)
+for _ in range(5):
+
+    df = df.repartition(16)
+
+    df = (
+        df.groupBy((df.id % 500).alias("group"))
+          .avg("value")
+    )
+
+result = df.collect()
 
 end = time.time()
 
-print("LONG JOB")
-print("Execution Time:", end - start)
+print(f"LONG JOB TIME: {round(end - start, 2)} sec")
 
 spark.stop()
