@@ -1,0 +1,10 @@
+Job Name,CPU,Waiting Time,Execution Time,Turnaround Time
+tiny_job,1,0,5.06,5.06
+short_job,1,5.06,3.83,8.89
+burst_job,2,8.89,5.87,14.76
+medium_job,2,14.76,4.86,19.62
+io_job,3,19.62,7.94,27.56
+cpu_heavy_job,4,27.56,8.9,36.46
+analytics_job,3,36.46,8.99,45.45
+long_job,4,45.45,2.47,47.92
+massive_job,4,47.92,12.98,60.9
