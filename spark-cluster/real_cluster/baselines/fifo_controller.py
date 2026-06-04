@@ -1,3 +1,14 @@
+import sys
+import os
+
+sys.path.append(
+    os.path.dirname(
+        os.path.dirname(
+            os.path.abspath(__file__)
+        )
+    )
+)
+
 import subprocess
 import time
 import csv
@@ -6,18 +17,9 @@ import numpy as np
 
 MASTER_URL = "spark://spark-master:7077"
 
-jobs = [
+from workload_generator import generate_dynamic_jobs
 
-    ("tiny_job", "tiny_job.py", 1),
-    ("short_job", "short_job.py", 1),
-    ("cpu_heavy_job", "cpu_heavy_job.py", 4),
-    ("medium_job", "medium_job.py", 2),
-    ("io_job", "io_job.py", 3),
-    ("burst_job", "burst_job.py", 2),
-    ("analytics_job", "analytics_job.py", 3),
-    ("long_job", "long_job.py", 4),
-    ("massive_job", "massive_job.py", 4),
-]
+jobs = generate_dynamic_jobs(30)
 
 os.makedirs("metrics", exist_ok=True)
 
@@ -45,9 +47,9 @@ total_start = time.time()
 
 queue_wait = 0
 
-for job_name, file_name, cpu in jobs:
+for job in jobs:
 
-    print(f"\nRunning {job_name}")
+    print(f"\nRunning {job['name']}")
 
     waiting = round(queue_wait, 2)
 
@@ -56,7 +58,7 @@ for job_name, file_name, cpu in jobs:
     command = f"""
     docker exec spark-master /opt/spark/bin/spark-submit \
     --master {MASTER_URL} \
-    /opt/spark/workloads/{file_name}
+    {job['path']}
     """
 
     subprocess.run(command, shell=True)
@@ -72,24 +74,23 @@ for job_name, file_name, cpu in jobs:
     queue_wait += execution
 
     results.append((
-        job_name,
-        cpu,
-        waiting,
-        execution,
-        turnaround
-    ))
-
+    job["name"],
+    job["cpu"],
+    waiting,
+    execution,
+    turnaround
+))
     with open(CSV_FILE, "a", newline="") as file:
 
         writer = csv.writer(file)
 
         writer.writerow([
-            job_name,
-            cpu,
-            waiting,
-            execution,
-            turnaround
-        ])
+    job["name"],
+    job["cpu"],
+    waiting,
+    execution,
+    turnaround
+])
 
 total_end = time.time()
 

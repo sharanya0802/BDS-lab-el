@@ -3,115 +3,72 @@ import subprocess
 import numpy as np
 import csv
 import os
+
 from stable_baselines3 import PPO
 
+from adaptive_layer import detect_workload_type
+from fairness_optimizer import apply_fairness
+from explainability import explain_decision
+from workload_generator import generate_dynamic_jobs
+
+
 # =========================================================
-# LOAD TRAINED PPO MODEL
+
+# LOAD PPO MODEL
 # =========================================================
 
 model = PPO.load("../../models/best_model")
 
 # =========================================================
-# WORKLOAD QUEUE
+# JOBS
 # =========================================================
 
-jobs = [
+# =========================================================
+# GENERATE DYNAMIC WORKLOAD
+# =========================================================
 
-    {
-        "name": "tiny_job",
-        "path": "/opt/spark/workloads/tiny_job.py",
-        "estimated_time": 1,
-        "cpu": 1,
-    },
+jobs = generate_dynamic_jobs()
 
-    {
-        "name": "short_job",
-        "path": "/opt/spark/workloads/short_job.py",
-        "estimated_time": 3,
-        "cpu": 1,
-    },
+print("\n==============================")
+print("DYNAMIC WORKLOAD GENERATED")
+print("==============================")
 
-    {
-        "name": "burst_job",
-        "path": "/opt/spark/workloads/burst_job.py",
-        "estimated_time": 4,
-        "cpu": 2,
-    },
+for job in jobs:
 
-    {
-        "name": "medium_job",
-        "path": "/opt/spark/workloads/medium_job.py",
-        "estimated_time": 6,
-        "cpu": 2,
-    },
-
-    {
-        "name": "io_job",
-        "path": "/opt/spark/workloads/io_job.py",
-        "estimated_time": 7,
-        "cpu": 3,
-    },
-
-    {
-        "name": "cpu_heavy_job",
-        "path": "/opt/spark/workloads/cpu_heavy_job.py",
-        "estimated_time": 8,
-        "cpu": 4,
-    },
-
-    {
-        "name": "analytics_job",
-        "path": "/opt/spark/workloads/analytics_job.py",
-        "estimated_time": 10,
-        "cpu": 3,
-    },
-
-    {
-        "name": "long_job",
-        "path": "/opt/spark/workloads/long_job.py",
-        "estimated_time": 12,
-        "cpu": 4,
-    },
-
-    {
-        "name": "massive_job",
-        "path": "/opt/spark/workloads/massive_job.py",
-        "estimated_time": 18,
-        "cpu": 4,
-    },
-]
+    print(
+        f"{job['name']} | "
+        f"CPU={job['cpu']} | "
+        f"EST={job['estimated_time']}"
+    )
 
 # =========================================================
-# CREATE METRICS DIRECTORY
+# METRICS FOLDER
 # =========================================================
 
 os.makedirs("metrics", exist_ok=True)
 
 CSV_FILE = "metrics/rl_metrics.csv"
 
-with open(CSV_FILE, mode="w", newline="") as file:
+with open(CSV_FILE, "w", newline="") as file:
 
     writer = csv.writer(file)
 
     writer.writerow([
-        "Job Name",
+        "Job",
         "CPU",
-        "Waiting Time",
-        "Execution Time",
-        "Turnaround Time"
+        "Waiting",
+        "Execution",
+        "Turnaround"
     ])
 
 # =========================================================
-# BUILD RL STATE VECTOR
+# BUILD PPO STATE
+# MUST MATCH TRAINING SHAPE = 12
 # =========================================================
 
 state = []
 
-MAX_JOBS = 4
-
-for i in range(MAX_JOBS):
-
-    job = jobs[i]
+for job in jobs[:4]:
 
     state.extend([
         job["estimated_time"] / 30.0,
@@ -128,105 +85,134 @@ print(state)
 print("Shape:", state.shape)
 
 # =========================================================
-# PPO MODEL PREDICTION
+# PPO PREDICTION
 # =========================================================
 
-action, _ = model.predict(state, deterministic=True)
-
-policy = int(action[0] * 3)
+action, _ = model.predict(
+    state,
+    deterministic=True
+)
 
 print("\n==============================")
-print("PPO DECISION")
+print("RAW PPO OUTPUT")
 print("==============================")
+print(action)
 
-print(f"Raw Action Output : {action}")
-print(f"Selected Policy   : {policy}")
+# PPO returns numpy array
 
-# =========================================================
-# RL POLICY SELECTION
-# =========================================================
+if isinstance(action, np.ndarray):
 
-print("\n==============================")
-print("SELECTED RL STRATEGY")
-print("==============================")
-
-# ---------------------------------------------------------
-# POLICY 0
-# Adaptive RL Scheduling
-# ---------------------------------------------------------
-
-if policy == 0:
-
-    print("Adaptive RL Scheduling")
-
-    jobs.sort(
-        key=lambda x: (
-            x["cpu"] * 0.7 +
-            x["estimated_time"] * 0.3
-        )
-    )
-
-# ---------------------------------------------------------
-# POLICY 1
-# Burst Optimized Scheduling
-# ---------------------------------------------------------
-
-elif policy == 1:
-
-    print("Burst Optimized Scheduling")
-
-    jobs.sort(
-        key=lambda x: (
-            x["estimated_time"] +
-            x["cpu"]
-        )
-    )
-
-# ---------------------------------------------------------
-# POLICY 2
-# Hybrid CPU-Time Scheduling
-# ---------------------------------------------------------
+    raw_action = float(action[0])
 
 else:
 
-    print("Hybrid CPU-Time Scheduling")
+    raw_action = float(action)
+
+# Convert continuous output -> policy
+
+if raw_action < 0.33:
+
+    action = 0
+
+elif raw_action < 0.66:
+
+    action = 1
+
+else:
+
+    action = 2
+
+print("\n==============================")
+print("PPO OUTPUT")
+print("==============================")
+print("Raw Action :", raw_action)
+print("Policy     :", action)
+
+# =========================================================
+# PPO DECISION
+# =========================================================
+
+if action == 0:
+
+    print("\nPPO Strategy : SJF Inspired")
 
     jobs.sort(
-        key=lambda x: (
-            x["cpu"] * 0.5 +
+        key=lambda x: x["estimated_time"]
+    )
+
+elif action == 1:
+
+    print("\nPPO Strategy : CPU Aware")
+
+    jobs.sort(
+        key=lambda x: x["cpu"]
+    )
+
+else:
+
+    print("\nPPO Strategy : Hybrid")
+
+    jobs.sort(
+        key=lambda x:
+        (
+            x["cpu"] * 0.5
+            +
             x["estimated_time"] * 0.5
         )
     )
 
 # =========================================================
-# SHOW FINAL ORDER
+# FAIRNESS LAYER
+# =========================================================
+
+jobs = apply_fairness(jobs)
+
+# =========================================================
+# EXPLAINABILITY
 # =========================================================
 
 print("\n==============================")
-print("FINAL JOB ORDER")
+print("EXPLANATIONS")
 print("==============================")
+
+avg_runtime = np.mean(
+    [j["estimated_time"] for j in jobs]
+)
+
+avg_cpu = np.mean(
+    [j["cpu"] for j in jobs]
+)
+
+queue_size = len(jobs)
 
 for job in jobs:
 
-    print(job["name"])
+    print(
+        explain_decision(
+            job,
+            avg_runtime,
+            avg_cpu,
+            queue_size
+        )
+    )
 
 # =========================================================
-# EXECUTE JOBS
+# EXECUTION
 # =========================================================
 
 results = []
 
 queue_wait = 0
 
+total_start = time.time()
+
 print("\n==============================")
 print("EXECUTING JOBS")
 print("==============================")
 
-total_start = time.time()
-
 for job in jobs:
 
-    print(f"\nSubmitting {job['name']}...")
+    print(f"\nSubmitting {job['name']}")
 
     waiting_time = round(queue_wait, 2)
 
@@ -242,7 +228,10 @@ for job in jobs:
 
     end = time.time()
 
-    execution_time = round(end - start, 2)
+    execution_time = round(
+        end - start,
+        2
+    )
 
     turnaround_time = round(
         waiting_time + execution_time,
@@ -251,19 +240,17 @@ for job in jobs:
 
     queue_wait += execution_time
 
-    results.append((
-        job["name"],
-        job["cpu"],
-        waiting_time,
-        execution_time,
-        turnaround_time
-    ))
+    results.append(
+        (
+            job["name"],
+            job["cpu"],
+            waiting_time,
+            execution_time,
+            turnaround_time
+        )
+    )
 
-    # -----------------------------------------------------
-    # SAVE METRICS
-    # -----------------------------------------------------
-
-    with open(CSV_FILE, mode="a", newline="") as file:
+    with open(CSV_FILE,"a",newline="") as file:
 
         writer = csv.writer(file)
 
@@ -275,63 +262,54 @@ for job in jobs:
             turnaround_time
         ])
 
-    print(
-        f"{job['name']} completed "
-        f"in {execution_time} sec"
-    )
-
 # =========================================================
-# OVERALL METRICS
+# METRICS
 # =========================================================
 
-total_end = time.time()
-
-makespan = round(total_end - total_start, 2)
-
-average_execution = round(
-    np.mean([r[3] for r in results]),
+makespan = round(
+    time.time() - total_start,
     2
 )
 
-average_waiting = round(
+avg_wait = round(
     np.mean([r[2] for r in results]),
     2
 )
 
-average_turnaround = round(
+avg_exec = round(
+    np.mean([r[3] for r in results]),
+    2
+)
+
+avg_turnaround = round(
     np.mean([r[4] for r in results]),
     2
 )
 
 throughput = round(
     len(results) / makespan,
-    2
-)
-
-# =========================================================
-# FAIRNESS INDEX
-# =========================================================
-
-execution_array = np.array([r[3] for r in results])
-
-fairness_index = round(
-    (
-        np.sum(execution_array) ** 2
-    ) /
-    (
-        len(execution_array) *
-        np.sum(execution_array ** 2)
-    ),
     3
 )
 
-# =========================================================
-# RESOURCE UTILIZATION
-# =========================================================
+execs = np.array([r[3] for r in results])
 
-resource_utilization = round(
+fairness = round(
     (
-        sum([r[1] for r in results]) /
+        np.sum(execs) ** 2
+    )
+    /
+    (
+        len(execs)
+        *
+        np.sum(execs ** 2)
+    ),
+    4
+)
+
+resource_util = round(
+    (
+        sum(r[1] for r in results)
+        /
         (4 * len(results))
     ) * 100,
     2
@@ -342,35 +320,30 @@ resource_utilization = round(
 # =========================================================
 
 print("\n==============================")
-print("RL SCHEDULING RESULTS")
+print("AEM-PPO RESULTS")
 print("==============================")
 
-for job, cpu, wait, exe, tat in results:
+for r in results:
 
     print(
-        f"{job:<15} "
-        f"CPU={cpu:<3} "
-        f"Wait={wait:<6} "
-        f"Exec={exe:<6} "
-        f"TAT={tat}"
+        f"{r[0]:<15}"
+        f"CPU={r[1]} "
+        f"WAIT={r[2]} "
+        f"EXEC={r[3]} "
+        f"TAT={r[4]}"
     )
-
-# =========================================================
-# SUMMARY
-# =========================================================
 
 print("\n==============================")
 print("SUMMARY")
 print("==============================")
 
-print(f"Jobs Executed         : {len(results)}")
-print(f"Makespan              : {makespan} sec")
-print(f"Average Execution     : {average_execution} sec")
-print(f"Average Waiting Time  : {average_waiting} sec")
-print(f"Average Turnaround    : {average_turnaround} sec")
-print(f"Throughput            : {throughput} jobs/sec")
-print(f"Fairness Index        : {fairness_index}")
-print(f"Resource Utilization  : {resource_utilization}%")
+print("Makespan             :", makespan)
+print("Average Waiting      :", avg_wait)
+print("Average Execution    :", avg_exec)
+print("Average Turnaround   :", avg_turnaround)
+print("Throughput           :", throughput)
+print("Fairness Index       :", fairness)
+print("Resource Utilization :", resource_util, "%")
 
 print("\nMetrics saved to:")
 print(CSV_FILE)
